@@ -1,0 +1,234 @@
+# =============================================================================
+# Multi-tool DevOps CI Runner Image — Ubuntu 24.04 LTS
+# Platform: linux/amd64
+# =============================================================================
+# To upgrade any tool — change ONLY the ARG version at the top, rebuild.
+#
+# Build command:
+#   DOCKER_BUILDKIT=1 docker build \
+#     --platform linux/amd64 \
+#     --progress=plain \
+#     -f Dockerfile3 \
+#     -t devops-runner:latest .
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# VERSION MANIFEST — edit here only, nothing else needs to change
+# -----------------------------------------------------------------------------
+ARG JAVA_PRIMARY=17
+ARG JAVA_SECONDARY=11
+ARG DOCKER_VERSION=29.3.1                  # apt installs latest stable; pin here for reference
+ARG PSQL_CLIENT_VERSION=15                 # maps to postgresql-client-15
+ARG JQ_VERSION=1.7                         # distro package, version for reference
+ARG YQ_VERSION=v4.52.5                     # mikefarah/yq release tag
+ARG KUBECTL_VERSION=1.34.0
+ARG HELM_VERSION=4.0.0
+ARG AZURE_CLI_VERSION=2.82.0
+ARG MAVEN_VERSION=3.9.12
+ARG ARGOCD_VERSION=3.2.3
+ARG NODE_MAJOR=20
+ARG NPM_VERSION=10.8.2
+ARG PYTHON_DEFAULT=3.9.20
+ARG PYTHON_SECONDARY=3.6.8
+ARG TERRAFORM_VERSION=1.14.8
+
+# Platform is passed via --platform flag at build time (linux/amd64)
+ARG TARGETPLATFORM
+ARG BUILDPLATFORM
+
+# =============================================================================
+# STAGE 1 — builder
+# Compiles Python via pyenv and installs Azure CLI.
+# Build-time deps (gcc, make, headers) stay here — never reach final image.
+# =============================================================================
+FROM ubuntu:24.04 AS builder
+
+# Re-declare ARGs needed in this stage
+ARG AZURE_CLI_VERSION
+ARG PYTHON_DEFAULT
+ARG PYTHON_SECONDARY
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYENV_ROOT=/opt/pyenv \
+    PATH="/opt/pyenv/bin:/opt/pyenv/shims:/usr/local/bin:$PATH"
+
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends \
+    build-essential git curl ca-certificates \
+    libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev \
+    libncursesw5-dev tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev \
+    python3 python3-pip python3-venv && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── Azure CLI in isolated venv ────────────────────────────────────────────────
+RUN python3 -m venv /opt/az && \
+    /opt/az/bin/pip install --no-cache-dir azure-cli==${AZURE_CLI_VERSION}
+
+# ── pyenv + Python versions ───────────────────────────────────────────────────
+RUN git clone --depth=1 https://github.com/pyenv/pyenv.git $PYENV_ROOT && \
+    git clone --depth=1 https://github.com/pyenv/pyenv-virtualenv.git \
+    $PYENV_ROOT/plugins/pyenv-virtualenv && \
+    pyenv install ${PYTHON_DEFAULT} && \
+    pyenv install ${PYTHON_SECONDARY} && \
+    pyenv global ${PYTHON_DEFAULT} && \
+    # Remove build artefacts (~300 MB)
+    rm -rf $PYENV_ROOT/sources $PYENV_ROOT/cache && \
+    # Strip test dirs and bytecode (~100 MB)
+    find $PYENV_ROOT/versions -type d -name test  -exec rm -rf {} + 2>/dev/null || true && \
+    find $PYENV_ROOT/versions -type d -name tests -exec rm -rf {} + 2>/dev/null || true && \
+    find $PYENV_ROOT/versions -name "*.pyc" -delete && \
+    find $PYENV_ROOT/versions -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+
+# =============================================================================
+# STAGE 2 — final runtime image
+# =============================================================================
+FROM ubuntu:24.04
+
+# Re-declare ARGs needed in this stage
+ARG JAVA_PRIMARY
+ARG JAVA_SECONDARY
+ARG PSQL_CLIENT_VERSION
+ARG YQ_VERSION
+ARG KUBECTL_VERSION
+ARG HELM_VERSION
+ARG MAVEN_VERSION
+ARG ARGOCD_VERSION
+ARG NODE_MAJOR
+ARG NPM_VERSION
+ARG TERRAFORM_VERSION
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Etc/UTC \
+    PYENV_ROOT=/opt/pyenv \
+    MAVEN_HOME=/opt/maven \
+    PATH="/opt/pyenv/bin:/opt/pyenv/shims:/usr/local/bin:$PATH"
+
+# ── Repos + all runtime apt packages in one layer ────────────────────────────
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends \
+    ca-certificates curl gnupg lsb-release apt-transport-https && \
+    \
+    # PostgreSQL repo
+    mkdir -p /etc/apt/keyrings && \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+    | gpg --dearmor -o /etc/apt/keyrings/postgresql.gpg && \
+    echo "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] \
+    https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+    > /etc/apt/sources.list.d/pgdg.list && \
+    \
+    # Docker CE repo
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+    | gpg --dearmor -o /etc/apt/keyrings/docker.gpg && \
+    echo "deb [signed-by=/etc/apt/keyrings/docker.gpg] \
+    https://download.docker.com/linux/ubuntu noble stable" \
+    > /etc/apt/sources.list.d/docker.list && \
+    \
+    # Node repo
+    curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && \
+    \
+    apt-get update -qq && \
+    apt-get install -y --no-install-recommends \
+    sudo unzip git procps \
+    openjdk-${JAVA_SECONDARY}-jdk \
+    openjdk-${JAVA_PRIMARY}-jdk \
+    docker-ce-cli \
+    postgresql-client-${PSQL_CLIENT_VERSION} \
+    jq \
+    python3 python3-venv \
+    nodejs && \
+    \
+    npm install -g npm@${NPM_VERSION} && \
+    \
+    apt-get autoremove -y && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+# ── JAVA_HOME — set to primary version, dynamic resolution ───────────────────
+RUN update-alternatives --set java \
+    /usr/lib/jvm/java-${JAVA_PRIMARY}-openjdk-amd64/bin/java 2>/dev/null || true && \
+    JAVA_HOME_REAL=$(dirname $(dirname $(readlink -f /usr/bin/java))) && \
+    echo "export JAVA_HOME=$JAVA_HOME_REAL"        >> /etc/profile.d/java.sh && \
+    echo "export PATH=\$JAVA_HOME/bin:\$PATH"      >> /etc/profile.d/java.sh && \
+    echo "JAVA_HOME=$JAVA_HOME_REAL"               >> /etc/environment
+
+# ── Copy pre-built artefacts from builder ────────────────────────────────────
+COPY --from=builder /opt/pyenv  /opt/pyenv
+COPY --from=builder /opt/az     /opt/az
+
+# ── Symlinks ──────────────────────────────────────────────────────────────────
+RUN ln -s /opt/az/bin/az /usr/local/bin/az
+
+# ── pyenv shell init ──────────────────────────────────────────────────────────
+RUN echo 'export PYENV_ROOT=/opt/pyenv'                           >> /etc/profile.d/pyenv.sh && \
+    echo 'export PATH="$PYENV_ROOT/bin:$PYENV_ROOT/shims:$PATH"' >> /etc/profile.d/pyenv.sh && \
+    echo 'eval "$(pyenv init -)"'                                 >> /etc/profile.d/pyenv.sh
+
+# ── Static binaries ───────────────────────────────────────────────────────────
+RUN \
+    # kubectl
+    curl -fsSL -o /usr/local/bin/kubectl \
+    https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl && \
+    chmod +x /usr/local/bin/kubectl && \
+    \
+    # Helm
+    curl -fsSL https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz \
+    | tar -xz -C /tmp && \
+    mv /tmp/linux-amd64/helm /usr/local/bin/helm && \
+    chmod +x /usr/local/bin/helm && \
+    rm -rf /tmp/linux-amd64 && \
+    \
+    # yq — pinned via YQ_VERSION ARG
+    curl -fsSL \
+    https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64 \
+    -o /usr/local/bin/yq && \
+    chmod +x /usr/local/bin/yq && \
+    \
+    # Maven
+    curl -fsSL \
+    https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
+    | tar -xz -C /opt && \
+    ln -s /opt/apache-maven-${MAVEN_VERSION} /opt/maven && \
+    ln -s /opt/maven/bin/mvn /usr/local/bin/mvn && \
+    \
+    # ArgoCD CLI
+    curl -fsSL -o /usr/local/bin/argocd \
+    https://github.com/argoproj/argo-cd/releases/download/v${ARGOCD_VERSION}/argocd-linux-amd64 && \
+    chmod +x /usr/local/bin/argocd && \
+    \
+    # Terraform
+    curl -fsSL \
+    https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip \
+    -o /tmp/tf.zip && \
+    unzip -q /tmp/tf.zip -d /usr/local/bin && \
+    chmod +x /usr/local/bin/terraform && \
+    rm /tmp/tf.zip
+
+# ── Non-root CI user ──────────────────────────────────────────────────────────
+RUN useradd -m ciuser && \
+    echo "ciuser ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ciuser
+
+USER ciuser
+WORKDIR /home/ciuser
+
+# ── Build-time smoke test ─────────────────────────────────────────────────────
+RUN set -eux && \
+    export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java)))) && \
+    export PATH="$JAVA_HOME/bin:$PATH" && \
+    echo "===== FINAL VERSION CHECK =====" && \
+    echo "" && echo "Java (primary):" && java -version 2>&1 && \
+    echo "" && echo "Docker:"         && docker --version && \
+    echo "" && echo "kubectl:"        && kubectl version --client && \
+    echo "" && echo "Helm:"           && helm version && \
+    echo "" && echo "Azure CLI:"      && az version && \
+    echo "" && echo "Postgres:"       && psql --version && \
+    echo "" && echo "jq:"             && jq --version && \
+    echo "" && echo "yq:"             && yq --version && \
+    echo "" && echo "Maven:"          && mvn --version && \
+    echo "" && echo "ArgoCD:"         && argocd version --client && \
+    echo "" && echo "Node:"           && node --version && \
+    echo "" && echo "npm:"            && npm --version && \
+    echo "" && echo "Python:"         && python --version && \
+    echo "" && echo "Terraform:"      && terraform version
+
+# Login shell ensures /etc/profile.d/* is sourced (JAVA_HOME, pyenv)
+CMD ["bash", "--login"]
